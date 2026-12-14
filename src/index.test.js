@@ -291,3 +291,57 @@ describe('replaceable upload keys', () => {
 		expect(isReplaceableUploadKey('/logo.png')).toBe(false);
 	});
 });
+
+describe('encoded keys, ranges and revalidation', () => {
+	test('follows a rename to a decoded R2 key and preserves download mode', async () => {
+		const key = 'guides/café #1.pdf';
+		const objects = { 'old.pdf': { customMetadata: { [REDIRECT_METADATA_KEY]: key } }, [key]: { body: 'guide' } };
+		const redirect = await serve('/old.pdf?download=true', objects);
+		const target = new URL(redirect.response.headers.get('Location'));
+		const { response } = await serve(target.pathname + target.search, objects);
+		expect(await response.text()).toBe('guide');
+		expect(response.headers.get('Content-Disposition')).toContain('attachment');
+	});
+
+	test('keeps decoded trash inaccessible and applies code restrictions to decoded keys', async () => {
+		const objects = { '_trash/file': {}, 'code/file': {} };
+		const trash = await serve('/%5Ftrash/file', objects);
+		expect(trash.lookups).not.toContain('_trash/file');
+		expect(trash.response.status).toBe(302);
+		const code = await serve('/%63ode/file', objects, { headers: { Origin: 'https://example.org' } });
+		expect(code.response.status).toBe(403);
+		expect((await serve('/bad%zz', objects)).response.status).toBe(302);
+	});
+
+	const video = { 'my video.mp4': { body: '0123456789' } };
+	test.each([
+		['-3', '7-9', '789'],
+		['-15', '0-9', '0123456789'],
+		['8-20', '8-9', '89'],
+	])('serves bytes=%s from the resolved key', async (range, bounds, body) => {
+		const { response } = await serve('/my%20video.mp4', video, { headers: { Range: 'bytes=' + range } });
+		expect(response.status).toBe(206);
+		expect(response.headers.get('Content-Range')).toBe('bytes ' + bounds + '/10');
+		expect(await response.text()).toBe(body);
+	});
+
+	test.each([['-0', 416], ['-', 400], ['1-2junk', 400]])('rejects bytes=%s', async (range, status) => {
+		expect((await serve('/my%20video.mp4', video, { headers: { Range: 'bytes=' + range } })).response.status).toBe(status);
+	});
+
+	test.each(['"etag-1"', '"old", W/"etag-1"', '*'])('revalidates %s before reading ranges', async (tag) => {
+		const headers = { 'If-None-Match': tag, Range: 'bytes=1-2' };
+		const { response, lookups } = await serve('/my%20video.mp4', video, { headers });
+		expect(response.status).toBe(304);
+		expect(response.body).toBeNull();
+		expect(response.headers.get('ETag')).toBe('"etag-1"');
+		expect(response.headers.get('Cache-Control')).toBe(BROWSER_CACHE_CONTROL);
+		expect(lookups).toHaveLength(2);
+	});
+
+	test('returns the file for stale validators', async () => {
+		const { response } = await serve('/my%20video.mp4', video, { headers: { 'If-None-Match': '"old"' } });
+		expect(response.status).toBe(200);
+		expect(await response.text()).toBe('0123456789');
+	});
+});

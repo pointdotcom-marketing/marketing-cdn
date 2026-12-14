@@ -108,7 +108,7 @@ export default {
 	async fetch(request, env) {
 		try {
 			const url = new URL(request.url);
-			const path = url.pathname.slice(1); // Remove leading slash
+			let path = url.pathname.slice(1); // Remove leading slash
 
 			const hubPath = ADMIN_REDIRECTS[url.pathname];
 			if (hubPath) {
@@ -130,18 +130,20 @@ export default {
 				return Response.redirect('https://point.com', 302);
 			}
 
-			// Get the file from R2
-			// url.pathname is decoded by the URL constructor (%20 -> space).
-			// We also try decodeURIComponent in case of double-encoding, and the
-			// raw request URI path in case Cloudflare passes it through encoded.
+			// URL.pathname retains escapes. Prefer existing literal keys, then decode once.
 			let object = await env.CDN_BUCKET.get(path);
-			if (!object) {
-				// Extract the raw (still-percent-encoded) path directly from request.url string
-				// by splitting on the host, avoiding the URL constructor's auto-decode.
-				const rawUrlPath = request.url.replace(/^https?:\/\/[^/]+/, '').split('?')[0].slice(1);
-				if (rawUrlPath !== path) {
-					object = await env.CDN_BUCKET.get(rawUrlPath);
+			if (!object && path.includes('%')) {
+				let decoded;
+				try {
+					decoded = decodeURIComponent(path);
+				} catch {
+					return Response.redirect('https://point.com', 302);
 				}
+				if (decoded.startsWith(TRASH_PREFIX)) {
+					return Response.redirect('https://point.com', 302);
+				}
+				path = decoded;
+				object = await env.CDN_BUCKET.get(path);
 			}
 
 			if (!object) {
@@ -209,11 +211,18 @@ export default {
 				headers.set('Access-Control-Allow-Origin', '*');
 			}
 
-			// Vary header removed - no manual compression
+			// GET and HEAD use weak comparison for If-None-Match, before processing ranges.
+			const validator = request.headers.get('If-None-Match');
+			if (validator && (request.method === 'GET' || request.method === 'HEAD')) {
+				const tags = validator.match(/(?:W\/)?"[^"]*"/g) ?? [];
+				if (validator.trim() === '*' || tags.some((tag) => tag.replace(/^W\//, '') === object.httpEtag)) {
+					return new Response(null, { status: 304, headers });
+				}
+			}
 
 			// Set Content-Disposition based on file type and download parameter
 			if (forceDownload) {
-				headers.set('Content-Disposition', `attachment; filename="${path.split('/').pop()}"`);
+				headers.set('Content-Disposition', `attachment; filename="${url.pathname.split('/').pop()}"`);
 			} else if (PREVIEW_TYPES.has(extension)) {
 				headers.set('Content-Disposition', 'inline');
 			}
@@ -231,9 +240,9 @@ export default {
 					try {
 						const range = request.headers.get('range');
 						const size = object.size;
-						const match = /bytes=(\d*)-(\d*)/.exec(range);
+						const match = /^bytes=(\d*)-(\d*)$/i.exec(range.trim());
 
-						if (!match) {
+						if (!match || (!match[1] && !match[2])) {
 							return new Response('Invalid Range Header', {
 								status: 400,
 								headers: {
@@ -243,13 +252,13 @@ export default {
 							});
 						}
 
-						let start = match[1] ? parseInt(match[1], 10) : 0;
-						let end = match[2] ? parseInt(match[2], 10) : size - 1;
-
-						// Handle open-ended ranges (e.g., bytes=0-)
-						if (match[1] && !match[2]) {
-							// For open-ended ranges, limit to 1MB chunks
-							end = Math.min(start + 1024 * 1024 - 1, size - 1);
+						const start = match[1] ? Number(match[1]) : Math.max(size - Number(match[2]), 0);
+						let end = size - 1;
+						if (match[1] && match[2]) {
+							end = Math.min(Number(match[2]), end);
+						} else if (match[1]) {
+							// Keep open-ended reads bounded to 1 MiB.
+							end = Math.min(start + 1024 * 1024 - 1, end);
 						}
 
 						// Validate ranges
@@ -285,7 +294,6 @@ export default {
 					} catch (error) {
 						console.error('Range request error:', error);
 						// Fall back to sending the full file
-						headers.set('Content-Range', `bytes */${object.size}`);
 
 						return new Response(object.body, {
 							headers,
